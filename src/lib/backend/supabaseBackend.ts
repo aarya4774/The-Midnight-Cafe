@@ -1551,6 +1551,9 @@ export class SupabaseBackend implements CafeBackend {
           if (payload.new) handlers.onSurprise?.(mapSurprise(payload.new as Record<string, unknown>));
         }
       )
+    let isSubscribed = false;
+
+    channel
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'shared_media_sessions', filter: `room_id=eq.${roomId}` },
@@ -1558,8 +1561,9 @@ export class SupabaseBackend implements CafeBackend {
           if (payload.new) handlers.onMediaSession?.(mapMediaSession(payload.new as Record<string, unknown>));
         }
       )
-      .subscribe((status) => {
+      .subscribe((status, err) => {
         if (status === 'SUBSCRIBED') {
+          isSubscribed = true;
           handlers.onConnectionChange('connected');
           channel.track({
             userId,
@@ -1567,27 +1571,36 @@ export class SupabaseBackend implements CafeBackend {
             zone: 'main_seating',
             sittingSeatId: null,
           });
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          handlers.onConnectionChange('reconnecting');
-        } else if (status === 'CLOSED') {
-          handlers.onConnectionChange('reconnecting');
+        } else {
+          isSubscribed = false;
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            console.warn('[Midnight Cafe Realtime]', status, err?.message ?? err ?? '');
+            handlers.onConnectionChange('reconnecting');
+          } else if (status === 'CLOSED') {
+            handlers.onConnectionChange('reconnecting');
+          }
         }
       });
 
     return {
       broadcastPlayerState(state: PlayerRealtimeState) {
+        if (!isSubscribed) return;
         channel.send({ type: 'broadcast', event: 'player_state', payload: state });
       },
       updatePresence(presence: Omit<PresenceInfo, 'lastSeen'>) {
+        if (!isSubscribed) return;
         channel.track(presence);
       },
       broadcastEmote(event: BroadcastEmoteEvent) {
+        if (!isSubscribed) return;
         channel.send({ type: 'broadcast', event: 'emote', payload: event });
       },
       broadcastConsumeAnim(event: BroadcastConsumeEvent) {
+        if (!isSubscribed) return;
         channel.send({ type: 'broadcast', event: 'consume', payload: event });
       },
       unsubscribe() {
+        isSubscribed = false;
         client.removeChannel(channel);
       },
     };
