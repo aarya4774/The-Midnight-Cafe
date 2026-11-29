@@ -1366,16 +1366,18 @@ export class SupabaseBackend implements CafeBackend {
     const client = requireSupabase();
     handlers.onConnectionChange('connecting');
 
-    const channel = client.channel(`room:${roomId}`, {
+    const liveChannel = client.channel(`room-live:${roomId}`, {
       config: {
         presence: { key: userId },
         broadcast: { self: false },
       },
     });
 
-    channel
+    let isSubscribed = false;
+
+    liveChannel
       .on('presence', { event: 'sync' }, () => {
-        const rawState = channel.presenceState<Omit<PresenceInfo, 'lastSeen'>>();
+        const rawState = liveChannel.presenceState<Omit<PresenceInfo, 'lastSeen'>>();
         const mapped: Record<string, PresenceInfo> = {};
         Object.entries(rawState).forEach(([key, entries]) => {
           const latest = entries[entries.length - 1];
@@ -1407,6 +1409,30 @@ export class SupabaseBackend implements CafeBackend {
           handlers.onConsumeAnim(payload as BroadcastConsumeEvent);
         }
       })
+      .subscribe((status, err) => {
+        if (status === 'SUBSCRIBED') {
+          isSubscribed = true;
+          handlers.onConnectionChange('connected');
+          liveChannel.track({
+            userId,
+            online: true,
+            zone: 'main_seating',
+            sittingSeatId: null,
+          });
+        } else {
+          isSubscribed = false;
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            console.warn('[Midnight Cafe Live Realtime]', status, err?.message ?? err ?? '');
+            handlers.onConnectionChange('reconnecting');
+          } else if (status === 'CLOSED') {
+            handlers.onConnectionChange('reconnecting');
+          }
+        }
+      });
+
+    const channel = client.channel(`room-db:${roomId}`);
+
+    channel
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` },
@@ -1551,9 +1577,6 @@ export class SupabaseBackend implements CafeBackend {
           if (payload.new) handlers.onSurprise?.(mapSurprise(payload.new as Record<string, unknown>));
         }
       )
-    let isSubscribed = false;
-
-    channel
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'shared_media_sessions', filter: `room_id=eq.${roomId}` },
@@ -1562,45 +1585,31 @@ export class SupabaseBackend implements CafeBackend {
         }
       )
       .subscribe((status, err) => {
-        if (status === 'SUBSCRIBED') {
-          isSubscribed = true;
-          handlers.onConnectionChange('connected');
-          channel.track({
-            userId,
-            online: true,
-            zone: 'main_seating',
-            sittingSeatId: null,
-          });
-        } else {
-          isSubscribed = false;
-          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-            console.warn('[Midnight Cafe Realtime]', status, err?.message ?? err ?? '');
-            handlers.onConnectionChange('reconnecting');
-          } else if (status === 'CLOSED') {
-            handlers.onConnectionChange('reconnecting');
-          }
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          console.warn('[Midnight Cafe DB Realtime]', status, err?.message ?? err ?? '');
         }
       });
 
     return {
       broadcastPlayerState(state: PlayerRealtimeState) {
         if (!isSubscribed) return;
-        channel.send({ type: 'broadcast', event: 'player_state', payload: state });
+        liveChannel.send({ type: 'broadcast', event: 'player_state', payload: state });
       },
       updatePresence(presence: Omit<PresenceInfo, 'lastSeen'>) {
         if (!isSubscribed) return;
-        channel.track(presence);
+        liveChannel.track(presence);
       },
       broadcastEmote(event: BroadcastEmoteEvent) {
         if (!isSubscribed) return;
-        channel.send({ type: 'broadcast', event: 'emote', payload: event });
+        liveChannel.send({ type: 'broadcast', event: 'emote', payload: event });
       },
       broadcastConsumeAnim(event: BroadcastConsumeEvent) {
         if (!isSubscribed) return;
-        channel.send({ type: 'broadcast', event: 'consume', payload: event });
+        liveChannel.send({ type: 'broadcast', event: 'consume', payload: event });
       },
       unsubscribe() {
         isSubscribed = false;
+        client.removeChannel(liveChannel);
         client.removeChannel(channel);
       },
     };
