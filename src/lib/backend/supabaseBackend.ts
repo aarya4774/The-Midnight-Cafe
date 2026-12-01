@@ -4,6 +4,7 @@ import { supabase } from '../supabaseClient';
 import type {
   AchievementRecord,
   AuthSession,
+  AvatarConfig,
   BroadcastConsumeEvent,
   BroadcastEmoteEvent,
   CafeConfig,
@@ -66,13 +67,19 @@ const DEFAULT_CAFE_CONFIG: CafeConfig = {
   timeAuto: false,
 };
 
+function extractCleanAvatar(raw: unknown): AvatarConfig {
+  const obj = (raw as Record<string, unknown>) ?? {};
+  const { _rt: _ignored, ...clean } = obj;
+  return { ...DEFAULT_AVATAR, ...clean } as AvatarConfig;
+}
+
 function mapProfile(row: Record<string, unknown>): UserProfile {
   return {
     id: String(row.id),
     displayName: String(row.display_name ?? 'Midnight Guest'),
     city: String(row.city ?? 'Starlight City'),
     timezone: String(row.timezone ?? 'UTC'),
-    avatar: { ...DEFAULT_AVATAR, ...((row.avatar_config as Record<string, unknown>) ?? {}) },
+    avatar: extractCleanAvatar(row.avatar_config),
     unlockedItems: Array.isArray(row.unlocked_items) ? (row.unlocked_items as string[]) : [],
     cozyBeans: Number(row.cozy_beans ?? 30),
     mood: row.mood ? (row.mood as MoodType) : 'relaxed',
@@ -352,6 +359,8 @@ function mapMediaSession(row: Record<string, unknown>): SharedMediaSession {
 
 export class SupabaseBackend implements CafeBackend {
   readonly mode = 'supabase' as const;
+  private cachedAvatarByUser = new Map<string, AvatarConfig>();
+  private latestRtByUser = new Map<string, PlayerRealtimeState>();
 
   async getSession(): Promise<AuthSession | null> {
     const client = requireSupabase();
@@ -446,7 +455,9 @@ export class SupabaseBackend implements CafeBackend {
     const client = requireSupabase();
     const { data, error } = await client.from('profiles').select('*').eq('id', userId).maybeSingle();
     if (error || !data) return null;
-    return mapProfile(data as Record<string, unknown>);
+    const mapped = mapProfile(data as Record<string, unknown>);
+    this.cachedAvatarByUser.set(userId, mapped.avatar);
+    return mapped;
   }
 
   async updateProfile(
@@ -460,7 +471,11 @@ export class SupabaseBackend implements CafeBackend {
     if (patch.displayName !== undefined) payload.display_name = patch.displayName;
     if (patch.city !== undefined) payload.city = patch.city;
     if (patch.timezone !== undefined) payload.timezone = patch.timezone;
-    if (patch.avatar !== undefined) payload.avatar_config = patch.avatar;
+    if (patch.avatar !== undefined) {
+      this.cachedAvatarByUser.set(userId, patch.avatar);
+      const rt = this.latestRtByUser.get(userId);
+      payload.avatar_config = rt ? { ...patch.avatar, _rt: rt } : patch.avatar;
+    }
     if (patch.unlockedItems !== undefined) payload.unlocked_items = patch.unlockedItems;
     if (patch.cozyBeans !== undefined) payload.cozy_beans = patch.cozyBeans;
     if (patch.mood !== undefined) payload.mood = patch.mood;
@@ -468,7 +483,9 @@ export class SupabaseBackend implements CafeBackend {
 
     const { data, error } = await client.from('profiles').upsert(payload, { onConflict: 'id' }).select().single();
     if (error || !data) throw new Error(error?.message ?? 'Failed to update profile');
-    return mapProfile(data as Record<string, unknown>);
+    const updated = mapProfile(data as Record<string, unknown>);
+    this.cachedAvatarByUser.set(userId, updated.avatar);
+    return updated;
   }
 
   async listMyRooms(userId: string): Promise<Room[]> {
@@ -1603,8 +1620,101 @@ export class SupabaseBackend implements CafeBackend {
         }
       });
 
-    // Automatic HTTPS polling fallback if WebSocket is blocked/throttled by ISP or firewall
+    // Automatic HTTPS live movement + state polling fallback if WebSocket is blocked/throttled
     let lastPingAt = 0;
+    let lastRestRtSentAt = 0;
+    let lastSeatSent: string | null = null;
+    let lastMovingSent = false;
+    let restRtWriteInFlight = false;
+    let partnerRtUpdatedAt = 0;
+    let cachedMemberIds: string[] = [userId];
+    let seededActionIds = false;
+    const seenActionMsgIds = new Set<string>();
+    const latestPresenceByUser: Record<string, PresenceInfo> = {};
+
+    const pushLocalRtViaRest = async (state: PlayerRealtimeState) => {
+      if (isSubscribed || restRtWriteInFlight) return;
+      let baseAvatar = this.cachedAvatarByUser.get(userId);
+      if (!baseAvatar) {
+        const prof = await this.getProfile(userId).catch(() => null);
+        baseAvatar = prof?.avatar ?? DEFAULT_AVATAR;
+        this.cachedAvatarByUser.set(userId, baseAvatar);
+      }
+      restRtWriteInFlight = true;
+      try {
+        lastRestRtSentAt = Date.now();
+        lastSeatSent = state.sittingSeatId;
+        lastMovingSent = state.isMoving;
+        await client
+          .from('profiles')
+          .update({
+            avatar_config: { ...baseAvatar, _rt: state },
+            last_seen_at: new Date().toISOString(),
+          })
+          .eq('id', userId);
+      } catch {
+        // ignore transient network errors
+      } finally {
+        restRtWriteInFlight = false;
+      }
+    };
+
+    let fastTick = 0;
+    const pollFastMovement = async () => {
+      if (isSubscribed) return;
+      try {
+        fastTick += 1;
+        if (cachedMemberIds.length < 2 || fastTick % 12 === 1) {
+          const { data: memRows } = await client.from('room_members').select('user_id').eq('room_id', roomId);
+          if (memRows?.length) {
+            cachedMemberIds = memRows.map((m) => String(m.user_id));
+          }
+        }
+        const { data: profRows } = await client
+          .from('profiles')
+          .select('id, avatar_config, last_seen_at, mood')
+          .in('id', cachedMemberIds);
+        if (!profRows) return;
+
+        const nowMs = Date.now();
+        let presenceChanged = false;
+        for (const row of profRows) {
+          const uid = String(row.id);
+          const rawCfg = (row.avatar_config as Record<string, unknown>) ?? {};
+          const rt = rawCfg._rt as PlayerRealtimeState | undefined;
+          const seenMs = row.last_seen_at ? new Date(String(row.last_seen_at)).getTime() : 0;
+          const isOnline = uid === userId || nowMs - seenMs < 45000;
+
+          if (uid !== userId && rt && typeof rt.x === 'number' && typeof rt.y === 'number') {
+            if ((rt.updatedAt ?? 0) > partnerRtUpdatedAt) {
+              partnerRtUpdatedAt = rt.updatedAt;
+              handlers.onRemotePlayerState(rt);
+            }
+          }
+
+          if (isOnline) {
+            latestPresenceByUser[uid] = {
+              userId: uid,
+              online: true,
+              zone: rt?.zone ?? 'main_seating',
+              sittingSeatId: rt?.sittingSeatId ?? null,
+              mood: row.mood ? (row.mood as MoodType) : undefined,
+              lastSeen: row.last_seen_at ? String(row.last_seen_at) : new Date().toISOString(),
+            };
+            presenceChanged = true;
+          } else if (latestPresenceByUser[uid]) {
+            delete latestPresenceByUser[uid];
+            presenceChanged = true;
+          }
+        }
+        if (presenceChanged) {
+          handlers.onPresenceChange({ ...latestPresenceByUser });
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+
     const pollSync = async () => {
       if (isSubscribed) return;
       try {
@@ -1625,25 +1735,31 @@ export class SupabaseBackend implements CafeBackend {
         notifyConn('connected');
         handlers.onMembersUpdated(members);
 
-        // Synthesize online presence for members active within 45s while WebSocket is down
-        const presenceFallback: Record<string, PresenceInfo> = {};
-        members.forEach((m) => {
-          const seenAt = m.profile?.lastSeenAt ? new Date(m.profile.lastSeenAt).getTime() : 0;
-          const isRecent = m.userId === userId || nowMs - seenAt < 45000;
-          if (isRecent) {
-            presenceFallback[m.userId] = {
-              userId: m.userId,
-              online: true,
-              zone: 'main_seating',
-              sittingSeatId: null,
-              mood: m.profile?.mood,
-              lastSeen: m.profile?.lastSeenAt ?? new Date().toISOString(),
-            };
-          }
-        });
-        handlers.onPresenceChange(presenceFallback);
-
-        (msgRes.data ?? []).reverse().forEach((m) => handlers.onMessage(mapMessage(m as Record<string, unknown>)));
+        const msgs = (msgRes.data ?? []).reverse().map((m) => mapMessage(m as Record<string, unknown>));
+        if (!seededActionIds) {
+          seededActionIds = true;
+          msgs.forEach((m) => {
+            if (m.type === 'action') seenActionMsgIds.add(m.id);
+          });
+        } else {
+          msgs.forEach((m) => {
+            if (m.type === 'action' && !seenActionMsgIds.has(m.id)) {
+              seenActionMsgIds.add(m.id);
+              const act = m.metadata?.action as EmoteAction | undefined;
+              const toId = (m.metadata?.toUserId as string | undefined) ?? userId;
+              if (act && m.senderId !== userId) {
+                handlers.onEmote({
+                  id: m.id,
+                  fromUserId: m.senderId,
+                  toUserId: toId,
+                  action: act,
+                  createdAt: new Date(m.createdAt).getTime(),
+                });
+              }
+            }
+          });
+        }
+        msgs.forEach((m) => handlers.onMessage(m));
         (drinkRes.data ?? []).forEach((d) => handlers.onDrink(mapDrink(d as Record<string, unknown>)));
         (gameRes.data ?? []).forEach((g) => handlers.onGame(mapGame(g as Record<string, unknown>)));
         if (petRes.data) handlers.onPetUpdated?.(mapPet(petRes.data as Record<string, unknown>));
@@ -1653,17 +1769,32 @@ export class SupabaseBackend implements CafeBackend {
       }
     };
 
+    const fastPosTimer = window.setInterval(() => {
+      if (!isSubscribed) void pollFastMovement();
+    }, 550);
     const pollTimer = window.setInterval(() => {
-      void pollSync();
+      if (!isSubscribed) void pollSync();
     }, 3000);
     const initialFallbackTimer = window.setTimeout(() => {
-      if (!isSubscribed) void pollSync();
-    }, 2200);
+      if (!isSubscribed) {
+        void pollFastMovement();
+        void pollSync();
+      }
+    }, 1800);
 
     return {
-      broadcastPlayerState(state: PlayerRealtimeState) {
-        if (!isSubscribed) return;
-        liveChannel.send({ type: 'broadcast', event: 'player_state', payload: state });
+      broadcastPlayerState: (state: PlayerRealtimeState) => {
+        this.latestRtByUser.set(userId, state);
+        if (isSubscribed) {
+          liveChannel.send({ type: 'broadcast', event: 'player_state', payload: state });
+          return;
+        }
+        const now = Date.now();
+        const seatChanged = state.sittingSeatId !== lastSeatSent;
+        const stoppedMoving = lastMovingSent && !state.isMoving;
+        if (seatChanged || stoppedMoving || now - lastRestRtSentAt >= 450) {
+          void pushLocalRtViaRest(state);
+        }
       },
       updatePresence(presence: Omit<PresenceInfo, 'lastSeen'>) {
         if (!isSubscribed) return;
@@ -1679,6 +1810,7 @@ export class SupabaseBackend implements CafeBackend {
       },
       unsubscribe() {
         isSubscribed = false;
+        window.clearInterval(fastPosTimer);
         window.clearInterval(pollTimer);
         window.clearTimeout(initialFallbackTimer);
         client.removeChannel(liveChannel);
