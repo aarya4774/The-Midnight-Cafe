@@ -41,7 +41,7 @@ import type {
   WishBoardItem,
   WishCategory,
 } from '../../types/cafe';
-import type { CafeBackend, RoomChannelHandle, RoomSnapshot, RoomSubscriptionHandlers } from './types';
+import type { CafeBackend, ConnectionState, RoomChannelHandle, RoomSnapshot, RoomSubscriptionHandlers } from './types';
 import { computePetActionState, createDefaultMediaSession, normalizeRoom } from './worldHelpers';
 
 function requireSupabase() {
@@ -1364,7 +1364,20 @@ export class SupabaseBackend implements CafeBackend {
 
   subscribeRoom(roomId: string, userId: string, handlers: RoomSubscriptionHandlers): RoomChannelHandle {
     const client = requireSupabase();
-    handlers.onConnectionChange('connecting');
+    let connStatus: ConnectionState = 'connecting';
+    const notifyConn = (next: ConnectionState) => {
+      if (connStatus === next) return;
+      connStatus = next;
+      handlers.onConnectionChange(next);
+    };
+    notifyConn('connecting');
+
+    // Ensure Realtime socket carries the current Auth JWT immediately
+    void client.auth.getSession().then(({ data }) => {
+      if (data.session?.access_token) {
+        client.realtime.setAuth(data.session.access_token);
+      }
+    });
 
     const liveChannel = client.channel(`room-live:${roomId}`, {
       config: {
@@ -1412,7 +1425,7 @@ export class SupabaseBackend implements CafeBackend {
       .subscribe((status, err) => {
         if (status === 'SUBSCRIBED') {
           isSubscribed = true;
-          handlers.onConnectionChange('connected');
+          notifyConn('connected');
           liveChannel.track({
             userId,
             online: true,
@@ -1423,9 +1436,9 @@ export class SupabaseBackend implements CafeBackend {
           isSubscribed = false;
           if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
             console.warn('[Midnight Cafe Live Realtime]', status, err?.message ?? err ?? '');
-            handlers.onConnectionChange('reconnecting');
+            notifyConn('reconnecting');
           } else if (status === 'CLOSED') {
-            handlers.onConnectionChange('reconnecting');
+            notifyConn('reconnecting');
           }
         }
       });
@@ -1590,6 +1603,63 @@ export class SupabaseBackend implements CafeBackend {
         }
       });
 
+    // Automatic HTTPS polling fallback if WebSocket is blocked/throttled by ISP or firewall
+    let lastPingAt = 0;
+    const pollSync = async () => {
+      if (isSubscribed) return;
+      try {
+        const nowMs = Date.now();
+        if (nowMs - lastPingAt > 9000) {
+          lastPingAt = nowMs;
+          await client.from('profiles').update({ last_seen_at: new Date(nowMs).toISOString() }).eq('id', userId);
+        }
+        const [members, msgRes, drinkRes, gameRes, petRes, mediaRes] = await Promise.all([
+          this.fetchMembersWithProfiles(roomId),
+          client.from('messages').select('*').eq('room_id', roomId).order('created_at', { ascending: false }).limit(15),
+          client.from('drinks').select('*').eq('room_id', roomId).order('created_at', { ascending: false }).limit(8),
+          client.from('game_sessions').select('*').eq('room_id', roomId).order('updated_at', { ascending: false }).limit(8),
+          client.from('pets').select('*').eq('room_id', roomId).maybeSingle(),
+          client.from('shared_media_sessions').select('*').eq('room_id', roomId).maybeSingle(),
+        ]);
+
+        notifyConn('connected');
+        handlers.onMembersUpdated(members);
+
+        // Synthesize online presence for members active within 45s while WebSocket is down
+        const presenceFallback: Record<string, PresenceInfo> = {};
+        members.forEach((m) => {
+          const seenAt = m.profile?.lastSeenAt ? new Date(m.profile.lastSeenAt).getTime() : 0;
+          const isRecent = m.userId === userId || nowMs - seenAt < 45000;
+          if (isRecent) {
+            presenceFallback[m.userId] = {
+              userId: m.userId,
+              online: true,
+              zone: 'main_seating',
+              sittingSeatId: null,
+              mood: m.profile?.mood,
+              lastSeen: m.profile?.lastSeenAt ?? new Date().toISOString(),
+            };
+          }
+        });
+        handlers.onPresenceChange(presenceFallback);
+
+        (msgRes.data ?? []).reverse().forEach((m) => handlers.onMessage(mapMessage(m as Record<string, unknown>)));
+        (drinkRes.data ?? []).forEach((d) => handlers.onDrink(mapDrink(d as Record<string, unknown>)));
+        (gameRes.data ?? []).forEach((g) => handlers.onGame(mapGame(g as Record<string, unknown>)));
+        if (petRes.data) handlers.onPetUpdated?.(mapPet(petRes.data as Record<string, unknown>));
+        if (mediaRes.data) handlers.onMediaSession?.(mapMediaSession(mediaRes.data as Record<string, unknown>));
+      } catch {
+        // ignore transient network errors
+      }
+    };
+
+    const pollTimer = window.setInterval(() => {
+      void pollSync();
+    }, 3000);
+    const initialFallbackTimer = window.setTimeout(() => {
+      if (!isSubscribed) void pollSync();
+    }, 2200);
+
     return {
       broadcastPlayerState(state: PlayerRealtimeState) {
         if (!isSubscribed) return;
@@ -1609,6 +1679,8 @@ export class SupabaseBackend implements CafeBackend {
       },
       unsubscribe() {
         isSubscribed = false;
+        window.clearInterval(pollTimer);
+        window.clearTimeout(initialFallbackTimer);
         client.removeChannel(liveChannel);
         client.removeChannel(channel);
       },

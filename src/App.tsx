@@ -278,7 +278,7 @@ export function App() {
     setLoadingRoom(true);
     setRoomError(null);
 
-    const hydrateSnapshot = async () => {
+    const hydrateSnapshot = async (silent = false) => {
       try {
         const snap = await backend.getRoomSnapshot(activeRoom.id, me.id);
         if (cancelled) return;
@@ -309,21 +309,24 @@ export function App() {
           if (rec) setAchievements((prev) => [...prev, rec]);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && !silent) {
           setRoomError(err instanceof Error ? err.message : 'Could not enter private café.');
         }
       } finally {
-        if (!cancelled) setLoadingRoom(false);
+        if (!cancelled && !silent) setLoadingRoom(false);
       }
     };
 
-    hydrateSnapshot();
+    hydrateSnapshot(false);
 
+    let lastConnStatus: string = 'connecting';
     const handle = backend.subscribeRoom(activeRoom.id, me.id, {
       onConnectionChange: (status) => {
+        const prev = lastConnStatus;
+        lastConnStatus = status;
         setConnectionStatus(status);
-        if (status === 'connected') {
-          hydrateSnapshot();
+        if (status === 'connected' && prev !== 'connected') {
+          hydrateSnapshot(true);
         }
       },
       onPresenceChange: (map) => setPresenceByUser(map),
