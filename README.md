@@ -1,6 +1,6 @@
 # The Midnight Café ☕
 
-> *"Different cities. Same little café. Every night."* — Sangli ↔ Pune
+> *"Different cities. Same little café. Every night."* 
 
 A private, real-time multiplayer pixel-art virtual café built for two people in a long-distance relationship.
 
